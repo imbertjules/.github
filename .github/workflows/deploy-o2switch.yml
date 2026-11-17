@@ -1,0 +1,120 @@
+name: deploy-o2switch
+
+# Déploiement continu o2switch : une fusion vers la branche `prod` d'un dépôt
+# vaut mise en production (décision de Jules, 16/11/2026). Workflow réutilisable
+# (`workflow_call`) : chaque site l'appelle depuis son propre `.github/workflows/`.
+#
+# Voie réseau retenue : FTPS explicite (port 21). Pas de SSH (o2switch filtre
+# les ports SSH par IP source) et donc pas de rsync.
+#
+# Schéma : releases/<sha>/ -> bascule de la racine servie -> `version.txt` = sha
+# -> contrôle HTTP 200 + version.txt == sha -> sinon retour à la release
+# précédente et échec du job.
+
+on:
+  workflow_call:
+    inputs:
+      techno:
+        description: "static (rien à construire) | node (npm ci + build) | php (rien à construire)"
+        type: string
+        default: static
+      version_node:
+        description: "Version de Node quand techno=node"
+        type: string
+        default: "20"
+      dossier_source:
+        description: "Dossier à publier, relatif à la racine du dépôt (dist, public, jerome/public...)"
+        type: string
+        default: dist
+      commande_build:
+        description: "Commande de construction (vide = npm ci --no-audit --no-fund && npm run build)"
+        type: string
+        default: ""
+      remote_path:
+        description: "Chemin distant relatif à la racine du compte FTP (releases/ et bascule)"
+        type: string
+        default: "."
+      base_url:
+        description: "URL publique du site (ou du sous-dossier de test), avec / final"
+        type: string
+      garder:
+        description: "Nombre de releases conservées"
+        type: number
+        default: 5
+      simuler_echec_controle:
+        description: "Réservé au test du retour arrière : fausse volontairement version.txt"
+        type: boolean
+        default: false
+      ref_outils:
+        description: "Référence de imbertjules/.github (script de déploiement)"
+        type: string
+        default: main
+    secrets:
+      FTP_HOST:
+        required: true
+      FTP_USER:
+        required: true
+      FTP_PASSWORD:
+        required: true
+
+jobs:
+  deploy:
+    name: Déploiement o2switch
+    runs-on: ubuntu-latest
+    environment: production-o2switch
+    timeout-minutes: 20
+    steps:
+      - name: Récupérer le dépôt appelant
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Récupérer les outils de déploiement
+        uses: actions/checkout@v4
+        with:
+          repository: imbertjules/.github
+          ref: ${{ inputs.ref_outils }}
+          path: outils
+
+      - name: Installer Node
+        if: ${{ inputs.techno == 'node' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.version_node }}
+
+      - name: Construire le site
+        if: ${{ inputs.techno == 'node' }}
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.commande_build }}" ]; then
+            bash -c "${{ inputs.commande_build }}"
+          else
+            npm ci --no-audit --no-fund
+            npm run build
+          fi
+
+      - name: Envoyer par FTPS et contrôler
+        working-directory: src
+        env:
+          FTP_HOST: ${{ secrets.FTP_HOST }}
+          FTP_USER: ${{ secrets.FTP_USER }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          BASE_URL: ${{ inputs.base_url }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          DOSSIER: ${{ inputs.dossier_source }}
+        run: |
+          set -euo pipefail
+          ARGS=(--source "$DOSSIER" --remote "$REMOTE_PATH" --base-url "$BASE_URL"
+                --sha "$GITHUB_SHA" --keep "${{ inputs.garder }}")
+          if [ "${{ inputs.simuler_echec_controle }}" = "true" ]; then
+            ARGS+=(--simuler-echec)
+          fi
+          python3 ../outils/scripts/deploy_o2switch.py "${ARGS[@]}"
+
+      - name: Résumé
+        if: always()
+        run: |
+          echo "### o2switch — ${{ inputs.base_url }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- dépôt : $GITHUB_REPOSITORY@$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "- cible : ${{ inputs.remote_path }}" >> "$GITHUB_STEP_SUMMARY"
